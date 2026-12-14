@@ -6,7 +6,8 @@ import numpy as np
 import pandas as pd
 
 from .config import targets
-from .metrics import cuts_to_labels
+from .data import read_table
+from .metrics import cuts_to_labels, is_custom
 
 PROBA_METRICS = {"auc", "logloss", "map@3", "map@5"}
 
@@ -15,13 +16,23 @@ def _pred_type(cfg: dict, metric: str) -> str:
     t = cfg["submission"]["pred_type"]
     if t != "auto":
         return t
-    return "proba" if metric in PROBA_METRICS else "label"
+    # a custom metric is scored on the raw predictions, so they are what gets submitted
+    return "proba" if metric in PROBA_METRICS or is_custom(metric) else "label"
+
+
+def _same_id_type(a: pd.DataFrame, b: pd.DataFrame, id_col: str):
+    """Ids read as 42 in one file and "0042" in the other: compare them as texts."""
+    if pd.api.types.is_numeric_dtype(a[id_col]) != pd.api.types.is_numeric_dtype(b[id_col]):
+        return a.astype({id_col: str}), b.astype({id_col: str})
+    return a, b
 
 
 def build_submission(cfg: dict, ids: pd.Series, pred: np.ndarray, task: str, target_enc,
                      metric: str, sample: pd.DataFrame | None, cuts=None) -> pd.DataFrame:
     sub_cfg = cfg["submission"]
     id_col = sub_cfg["id_col"] or cfg["data"]["id_col"] or (sample.columns[0] if sample is not None else "id")
+    if sample is not None and id_col not in sample.columns:
+        raise ValueError(f"the sample has no id column '{id_col}'; set submission.id_col to its name there")
     names = targets(cfg)
     out_cols = [c for c in sample.columns if c != id_col] if sample is not None else names
     kind = _pred_type(cfg, metric)
@@ -57,12 +68,30 @@ def build_submission(cfg: dict, ids: pd.Series, pred: np.ndarray, task: str, tar
         else:
             labels = np.rint(values)
         frame[out_cols[0]] = labels.astype(int)
+    elif task == "custom":
+        if len(out_cols) != len(names):
+            raise ValueError(f"the sample has columns {out_cols} to fill but data.target is {names}")
+        for j, name in enumerate(names):
+            frame[name if set(names) == set(out_cols) else out_cols[j]] = pred[:, j]
     else:  # regression
         frame[out_cols[0]] = pred[:, 0]
 
     if sample is not None:
+        sample, frame = _same_id_type(sample, frame, id_col)
         frame = sample[[id_col]].merge(frame, on=id_col, how="left")[list(sample.columns)]
     return frame
+
+
+def write_submission(cfg: dict, sub: pd.DataFrame, sample: pd.DataFrame | None, path, task: str) -> list[str]:
+    """Write the submission and return the problems found in it."""
+    sub.to_csv(path, index=False)
+    id_col = cfg["submission"]["id_col"] or cfg["data"]["id_col"]
+    if task == "custom":  # texts such as "" or "NA" only turn into missing cells once the file is read back
+        sub = read_table(path, id_col=id_col)
+    problems = validate_submission(sub, sample, id_col)
+    if task == "custom" and sub.isna().to_numpy().any():
+        problems.append("missing values are empty predictions, or words like NA and null that pandas reads as empty")
+    return problems
 
 
 def validate_submission(sub: pd.DataFrame, sample: pd.DataFrame | None, id_col: str | None = None,
@@ -101,6 +130,12 @@ def score_submission(sub: pd.DataFrame, solution: pd.DataFrame, metric: str, tas
     from .data import TargetEncoder
     from .metrics import score
 
+    if id_col not in sub.columns:
+        raise ValueError(f"the submission has no id column '{id_col}' (the first of the solution, or --id-col)")
+    if sub[id_col].duplicated().any():
+        raise ValueError(f"the submission repeats {int(sub[id_col].duplicated().sum())} ids; one row per id is needed "
+                         "(put several boxes or lines in one cell)")
+    solution, sub = _same_id_type(solution, sub, id_col)
     merged = solution.merge(sub, on=id_col, suffixes=("_true", "_pred"))
     if len(merged) != len(solution):
         raise ValueError(f"{len(solution) - len(merged)} solution ids are missing from the submission")
@@ -110,6 +145,13 @@ def score_submission(sub: pd.DataFrame, solution: pd.DataFrame, metric: str, tas
     def col(name, side):
         return merged[f"{name}_{side}"] if f"{name}_{side}" in merged else merged[name]
 
+    if task == "custom":
+        names = pred_cols if set(pred_cols) <= set(true_cols) else true_cols
+        if len(names) != len(pred_cols):
+            raise ValueError(f"the solution has columns {true_cols}, the submission has {pred_cols}")
+        y = np.column_stack([col(c, "true").to_numpy(object) for c in names])
+        pred = np.column_stack([col(c, "pred").to_numpy(object) for c in pred_cols])
+        return score(metric, y, pred, task)
     if task == "segmentation":  # Dice between the pixel sets of the two RLE strings
         from .rle import rle_pixels
 

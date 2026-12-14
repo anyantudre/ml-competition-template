@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import logging
 import os
@@ -97,6 +98,39 @@ def timer(label: str):
     start = time.perf_counter()
     yield
     LOG.info("%s took %.1fs", label, time.perf_counter() - start)
+
+
+def load_object(spec: str, what: str = "entry"):
+    """Import `module:name` or `folder/file.py:name`, looking first in the folder mlt runs from."""
+    root = Path.cwd()
+    module, _, name = str(spec).rpartition(":")
+    if module.endswith(".py"):
+        file = (root / module.replace("\\", "/")).resolve()
+        if not file.is_relative_to(root.resolve()):
+            raise ValueError(f"{what} '{spec}': the file must be inside the folder you run mlt from ({root})")
+        module = ".".join(file.relative_to(root.resolve()).with_suffix("").parts)
+    if not module or module.startswith(".") or not name.isidentifier():
+        raise ValueError(f"{what} must look like module:name, for example solution:Model (got '{spec}')")
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    if module not in sys.modules:
+        importlib.invalidate_caches()
+    local = root.joinpath(*module.split(".")).with_suffix(".py")
+    clash = f"{what} '{spec}': another Python module is also called '{module.split('.')[0]}': rename yours"
+    try:
+        found = importlib.import_module(module)
+    except ModuleNotFoundError as exc:
+        if not exc.name or not f"{module}.".startswith(f"{exc.name}."):
+            raise  # the module exists but one of its own imports is missing
+        raise ImportError(clash if local.exists() and local.resolve().name == local.name else
+                          f"{what} '{spec}': no module '{module}' in {root} (run mlt from the project folder; write "
+                          "folder.file:name, and no dot inside a folder name)") from exc
+    origin = getattr(found, "__file__", None)
+    if local.exists() and (not origin or Path(origin).resolve() != local.resolve()):
+        raise ImportError(clash)
+    if not hasattr(found, name):
+        raise ValueError(f"{what} '{spec}': {origin or module} has no '{name}'")
+    return getattr(found, name)
 
 
 def get_device(preference: str = "auto"):

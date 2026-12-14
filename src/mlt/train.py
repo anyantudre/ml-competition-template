@@ -7,7 +7,7 @@ the result:
     state.json        task, metric, classes, columns, ordinal cuts
     metrics.json      CV score, per-fold scores, timings, folds hash, git commit
     oof.csv           id, fold, target(s), out-of-fold predictions
-    test_pred.csv     id, test predictions averaged over folds
+    test_pred.csv     id, test predictions averaged over folds (custom task: Pipeline.combine)
     submission.csv    built from test_pred.csv and checked against sample_submission
     importance.csv    mean feature importance over folds (tree and linear models)
     models/fold*/     fitted preprocessors and models
@@ -29,10 +29,10 @@ from . import __version__
 from .config import save_config, targets
 from .data import TargetEncoder, feature_columns, load_data, resolve_task, row_ids
 from .folds import default_scheme, fold_ids, get_folds, train_mask
-from .metrics import fit_cuts, get_metric, score
+from .metrics import fit_cuts, get_metric, is_custom, score
 from .pipelines import get_pipeline
-from .submission import build_submission, validate_submission
-from .utils import LOG, git_sha, seed_everything, setup_logging, write_json
+from .submission import build_submission, write_submission
+from .utils import LOG, git_sha, load_object, seed_everything, setup_logging, write_json
 
 COMPATIBLE = {
     "proba": {"binary", "multiclass", "multilabel"},
@@ -55,6 +55,9 @@ class RunResult:
 
 def check_metric(metric: str, task: str) -> None:
     m = get_metric(metric)
+    if is_custom(metric):
+        load_object(metric, "metric")  # fail now, not after the first fold
+        return
     if task not in COMPATIBLE[m.kind] and not (metric == "qwk" and task in {"multiclass", "ordinal"}):
         raise ValueError(f"metric '{metric}' does not fit task '{task}'")
 
@@ -105,7 +108,9 @@ def run_cv(cfg: dict, save: bool = True, trial=None, ctx: dict | None = None) ->
     LOG.info("%s | %s %s | metric %s | %d rows | %s folds %s", cfg["name"], cfg["modality"], task,
              metric, len(train), scheme, run_folds)
 
-    oof = np.full((len(train), enc.n_outputs), np.nan)
+    if task == "custom" and test is not None:  # a sample that does not fit fails now, not after training
+        build_submission(cfg, row_ids(cfg, test), np.full((len(test), enc.n_outputs), ""), task, enc, metric, ctx["sample"])
+    oof = np.full((len(train), enc.n_outputs), np.nan, dtype=object if task == "custom" else float)
     test_preds, fold_scores, importances = [], [], []
     thr = cfg["submission"]["threshold"]
     for k in run_folds:
@@ -114,11 +119,11 @@ def run_cv(cfg: dict, save: bool = True, trial=None, ctx: dict | None = None) ->
         va = folds == k
         art = pipe.fit_fold(train[tr].reset_index(drop=True), y_model[tr],
                             train[va].reset_index(drop=True), y_model[va], test, k)
-        oof[va] = inverse(pipe.predict(art, train[va].reset_index(drop=True)))
+        oof[va] = inverse(pipe.predictions(art, train[va].reset_index(drop=True)))
         s = score(metric, y[va], oof[va], task, threshold=thr)
         fold_scores.append(s)
-        if test is not None:
-            test_preds.append(inverse(pipe.predict(art, test)))
+        if test is not None and not (test_preds and pipe.first_fold_only):
+            test_preds.append(inverse(pipe.predictions(art, test)))
         imp = pipe.importance(art)
         if imp is not None:
             importances.append(imp)
@@ -132,23 +137,28 @@ def run_cv(cfg: dict, save: bool = True, trial=None, ctx: dict | None = None) ->
             if trial.should_prune():
                 raise optuna.TrialPruned()
 
-    scored = np.isin(folds, run_folds)
-    cuts = None
-    cv = score(metric, y[scored], oof[scored], task, threshold=thr)
-    extra = {}
-    if task == "ordinal":
-        classes = np.unique(y).tolist()
-        cuts = {"cuts": fit_cuts(y[scored], oof[scored, 0]), "classes": classes}
-        extra["qwk_rounded"] = cv
-        cv = score(metric, y[scored], oof[scored], task, cuts=cuts["cuts"], classes=classes)
-        LOG.info("ordinal cuts %s", np.round(cuts["cuts"], 3).tolist())
-    test_pred = np.mean(test_preds, axis=0) if test_preds else None
+    cv, cuts, extra = score_oof(y, oof, np.isin(folds, run_folds), task, metric, thr)
+    test_pred = pipe.combine_folds(test_preds) if test_preds else None
+    if test_preds and pipe.first_fold_only and len(run_folds) > 1:
+        LOG.info("test predictions come from fold %d only; add combine() to your class to use every fold", run_folds[0])
     LOG.info("CV %s %.5f  (folds %.5f +- %.5f)", metric, cv, np.mean(fold_scores), np.std(fold_scores))
     result = RunResult(cfg["name"], cv, fold_scores, run_dir if save else None, oof, test_pred, extra)
     if save:
         write_run(cfg, ctx, result, cuts=cuts, columns=columns, importances=importances,
                   duration=time.perf_counter() - start)
     return result
+
+
+def score_oof(y, oof, scored, task: str, metric: str, thr: float):
+    """CV score over the scored rows, with the rounding cuts of an ordinal target."""
+    cv = score(metric, y[scored], oof[scored], task, threshold=thr)
+    if task != "ordinal":
+        return cv, None, {}
+    classes = np.unique(y).tolist()
+    cuts = {"cuts": fit_cuts(y[scored], oof[scored, 0]), "classes": classes}
+    LOG.info("ordinal cuts %s", np.round(cuts["cuts"], 3).tolist())
+    tuned = score(metric, y[scored], oof[scored], task, cuts=cuts["cuts"], classes=classes)
+    return tuned, cuts, {"qwk_rounded": cv}
 
 
 def pred_frame(ids, pred, enc) -> pd.DataFrame:
@@ -178,9 +188,8 @@ def write_run(cfg, ctx, result: RunResult, cuts=None, columns=None, importances=
         test_ids = row_ids(cfg, ctx["test"])
         pred_frame(test_ids, result.test_pred, enc).to_csv(run_dir / "test_pred.csv", index=False)
         sub = build_submission(cfg, test_ids, result.test_pred, task, enc, metric, ctx["sample"], cuts)
-        problems = validate_submission(sub, ctx["sample"], cfg["submission"]["id_col"] or cfg["data"]["id_col"])
         sub_path = run_dir / cfg["submission"]["file"]
-        sub.to_csv(sub_path, index=False)
+        problems = write_submission(cfg, sub, ctx["sample"], sub_path, task)
         if problems:
             LOG.warning("submission problems: %s", "; ".join(problems))
         else:
@@ -189,7 +198,7 @@ def write_run(cfg, ctx, result: RunResult, cuts=None, columns=None, importances=
         "name": cfg["name"], "modality": cfg["modality"], "task": task, "metric": metric,
         "cv": result.score, "fold_mean": float(np.mean(result.fold_scores)),
         "fold_std": float(np.std(result.fold_scores)), "fold_scores": result.fold_scores,
-        **result.extra, "model": cfg["model"]["name"], "backbone": cfg["model"]["backbone"],
+        **result.extra, "model": cfg["model"]["name"] or cfg["model"]["entry"], "backbone": cfg["model"]["backbone"],
         "n_train": len(ctx["train"]), "folds_file": str(ctx["folds_path"]), "folds_hash": ctx["folds_hash"],
         "duration_s": round(duration, 1), "git": git_sha(), "mlt": __version__,
         "python": platform.python_version(), "submission": str(sub_path) if sub_path else None,

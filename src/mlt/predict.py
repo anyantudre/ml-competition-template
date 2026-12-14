@@ -8,9 +8,9 @@ import numpy as np
 import pandas as pd
 
 from .config import load_config
-from .data import TargetEncoder, read_table, row_ids
+from .data import TargetEncoder, read_sample, read_table, row_ids
 from .pipelines import get_pipeline
-from .submission import build_submission, validate_submission
+from .submission import build_submission, write_submission
 from .utils import LOG, read_json
 
 
@@ -18,7 +18,7 @@ class Predictor:
     def __init__(self, run_dir: str | Path):
         self.run_dir = Path(run_dir)
         if not (self.run_dir / "models").exists():
-            raise FileNotFoundError(f"{self.run_dir}/models not found (was train.save_models false?)")
+            raise FileNotFoundError(f"{self.run_dir}/models not found (imported run, or train.save_models false?)")
         self.cfg = load_config(self.run_dir / "config.yaml")
         self.state = read_json(self.run_dir / "state.json")
         self.task = self.state["task"]
@@ -27,7 +27,9 @@ class Predictor:
         columns = self.state["columns"]
         self.pipe = get_pipeline(self.cfg, self.task, self.enc, self.metric,
                                  tuple(columns) if columns else None)
-        self.folders = sorted((self.run_dir / "models").glob("fold*"), key=lambda p: int(p.name[4:]))
+        # the folds that made the test predictions of the run
+        folds = self.state["folds"][:1] if self.pipe.first_fold_only else self.state["folds"]
+        self.folders = [self.run_dir / "models" / f"fold{f}" for f in folds]
         self.artifacts = [self.pipe.load(f) for f in self.folders]
         LOG.info("loaded %d fold models from %s", len(self.artifacts), self.run_dir)
 
@@ -37,8 +39,7 @@ class Predictor:
             for c in self.state["columns"][0]:
                 if c not in df.columns:
                     df[c] = np.nan
-        preds = [self.pipe.predict(a, df) for a in self.artifacts]
-        pred = np.mean(preds, axis=0)
+        pred = self.pipe.combine_folds([self.pipe.predictions(a, df) for a in self.artifacts])
         if self.cfg["target_transform"] == "log1p":
             pred = np.expm1(pred)
         return pred
@@ -55,6 +56,8 @@ class Predictor:
             return self.enc.decode(idx).tolist()
         if self.task == "multilabel":
             return (pred >= self.cfg["submission"]["threshold"]).astype(int).tolist()
+        if self.task == "custom" and pred.shape[1] > 1:
+            return pred.tolist()
         return pred[:, 0].tolist()
 
 
@@ -65,13 +68,11 @@ def predict_file(run_dir: str, input_path: str, out: str | None = None,
 
         return predict_segmentation(run_dir, input_path, out)
     p = Predictor(run_dir)
-    df = read_table(input_path)
-    sample = read_table(sample_path) if sample_path else None
+    df = read_table(input_path, id_col=p.cfg["data"]["id_col"])
+    sample = read_sample(p.cfg, sample_path)
     sub = p.submission(df, sample)
-    problems = validate_submission(sub, sample, p.cfg["submission"]["id_col"] or p.cfg["data"]["id_col"])
-    for msg in problems:
-        LOG.warning("submission problem: %s", msg)
     out_path = Path(out or Path(run_dir) / "submission_predict.csv")
-    sub.to_csv(out_path, index=False)
+    for msg in write_submission(p.cfg, sub, sample, out_path, p.task):
+        LOG.warning("submission problem: %s", msg)
     LOG.info("wrote %s (%d rows)", out_path, len(sub))
     return out_path

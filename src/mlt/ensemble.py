@@ -16,12 +16,11 @@ import time
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 from scipy import optimize
 from scipy.stats import rankdata
 
 from .config import load_config, save_config, targets
-from .data import TargetEncoder, read_table
+from .data import TargetEncoder, read_predictions, read_sample, read_table
 from .metrics import fit_cuts, get_metric, score
 from .submission import build_submission, validate_submission
 from .train import append_registry
@@ -34,9 +33,11 @@ class Member:
         self.cfg = load_config(self.dir / "config.yaml")
         self.state = read_json(self.dir / "state.json")
         self.info = read_json(self.dir / "metrics.json")
-        self.oof = pd.read_csv(self.dir / "oof.csv")
+        custom = self.state["task"] == "custom"
+        self.oof = (read_predictions(self.dir / "oof.csv", self.cfg["data"]["id_col"] or "row")
+                    if custom else read_table(self.dir / "oof.csv"))
         test_path = self.dir / "test_pred.csv"
-        self.test = pd.read_csv(test_path) if test_path.exists() else None
+        self.test = read_table(test_path) if test_path.exists() else None
         self.pred_cols = [c for c in self.oof.columns if c == "pred" or c.startswith("pred_")]
 
     @property
@@ -59,6 +60,11 @@ def load_members(runs) -> list[Member]:
             raise ValueError(f"{m.name} and {first.name} have different prediction columns")
     if first.state["task"] == "segmentation":
         raise ValueError("ensembling segmentation runs is not supported; average their masks in a notebook")
+    if first.state["task"] == "custom":
+        raise ValueError("custom predictions (text, boxes...) cannot be averaged or weighted; combine them in your "
+                         "own script from each run's oof.csv and test_pred.csv, then register it with mlt import")
+    if len({m.cfg["metric_direction"] for m in members}) > 1:
+        raise ValueError("the runs disagree on metric_direction")
     return members
 
 
@@ -194,7 +200,7 @@ def ensemble_runs(runs, method="weighted", name=None, output_dir="outputs", stac
         test = first.test[[first.test.columns[0]]].copy()
         test[first.pred_cols] = test_blend
         test.to_csv(run_dir / "test_pred.csv", index=False)
-        sample = read_table(cfg["data"]["sample_submission"]) if cfg["data"]["sample_submission"] else None
+        sample = read_sample(cfg, cfg["data"]["sample_submission"])
         sub = build_submission(out_cfg, test.iloc[:, 0], test_blend, task, enc, metric, sample, cuts)
         sub_path = run_dir / cfg["submission"]["file"]
         sub.to_csv(sub_path, index=False)

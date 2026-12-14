@@ -76,6 +76,8 @@ def default_space(cfg: dict) -> dict:
     name = cfg["model"]["name"]
     if name in DEFAULT_SPACES:
         return DEFAULT_SPACES[name]
+    if cfg["modality"] == "custom":
+        raise ValueError("no default search space for your own model; set tune.space in the config")
     if cfg["modality"] != "tabular" or name == "entity_nn":
         return DEFAULT_SPACES["neural"]
     raise ValueError(f"no default search space for '{name}'; set tune.space in the config")

@@ -25,6 +25,7 @@ EXAMPLES = {
     "wine_quality": ("tabular ordinal target, QWK, OpenML 40691", "configs/examples/wine_quality.yaml"),
     "yeast": ("tabular multilabel (14 labels), OpenML 40597", "configs/examples/yeast.yaml"),
     "newsgroups": ("text multiclass, 4 topics of 20 Newsgroups, 2k docs", "configs/examples/newsgroups_tfidf.yaml"),
+    "shorthand": ("custom text to text, shorthand notes by 30 writers (offline)", "configs/examples/custom_shorthand.yaml"),
     "digits": ("image classification, 8x8 digits upscaled to 32x32 PNG (offline)", "configs/examples/digits.yaml"),
     "digits_seg": ("segmentation, digit strokes as masks, RLE submission (offline)", "configs/examples/digits_seg.yaml"),
 }
@@ -147,6 +148,32 @@ def _make_newsgroups(out):
     df = _with_id(df)
     tr, te = _split(df, "topic")
     _write(out, tr, te, "id", ["topic"])
+
+
+def _make_shorthand(out):
+    """Invented notes typed in shorthand by 30 writers; the test writers are not in train."""
+    people = ["André", "Chloé", "Maria", "Moses", "Zoë", "the doctor", "the teacher", "my brother"]
+    verbs = ["bought", "brought", "found", "sold", "cleaned", "painted", "lost", "repaired"]
+    things = ["a boat", "a boot", "the bread", "the board", "a coat", "the cat", "a radio", "the red door", "a café table"]
+    places = ["at home", "in the market", "near the river", "in town", "at the hotel", "by the road", ""]
+    rng = np.random.default_rng(42)
+    rows = []
+    for w in range(30):
+        ampersand, keep_first = rng.random(2) < 0.5  # two habits of this writer
+        for _ in range(20):
+            who, verb, thing, place = (str(rng.choice(x)) for x in (people, verbs, things, places))
+            text = f"{who} {verb} {thing} {place}".strip()
+            if rng.random() < 0.3:
+                text += f" and {rng.choice(verbs)} {rng.choice(things)}"
+            typed = []
+            for word in text.split():
+                head = word[:1] if keep_first or word[0] in "aeiou" else ""
+                short = head + "".join(c for c in word[len(head):] if c not in "aeiouéë")
+                typed.append("&" if word == "and" and ampersand else short)
+            rows.append({"id": f"w{w:02d}_{len(rows):03d}", "writer": f"w{w:02d}", "typed": " ".join(typed), "text": text})
+    df = pd.DataFrame(rows)
+    test = df["writer"].isin([f"w{w:02d}" for w in range(24, 30)])
+    _write(out, df[~test], df[test], "id", ["text"], sample_values="")
 
 
 def _digit_images(out: Path, size: int = 32):

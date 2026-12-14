@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 from sklearn import model_selection
 
-from .data import row_ids
+from .data import read_table, row_ids
 from .utils import LOG, array_hash
 
 SCHEMES = ("kfold", "stratified", "binned", "group", "stratified_group", "time", "holdout")
@@ -54,6 +54,16 @@ def make_folds(df: pd.DataFrame, y: np.ndarray, cfg: dict, task: str) -> np.ndar
     folds = np.full(n, -1, dtype=np.int64)
     idx = np.arange(n)
 
+    if task == "custom" and scheme in {"stratified", "binned", "stratified_group"}:
+        raise ValueError(f"cv.scheme {scheme} needs classes or numbers as target; "
+                         "with task: custom use kfold, group, time or holdout")
+    group = cv["group_col"]
+    if group and scheme in {"group", "stratified_group", "holdout"}:
+        if group not in df.columns:
+            raise KeyError(f"cv.group_col '{group}' is not a column of the training file")
+        if scheme != "stratified_group" and df[group].isna().any():
+            raise ValueError(f"cv.group_col '{group}' is empty in {int(df[group].isna().sum())} training rows; "
+                             "fill it, for example with the row id")
     if scheme == "kfold":
         splitter = model_selection.KFold(k, shuffle=True, random_state=seed).split(idx)
     elif scheme == "stratified":
@@ -83,6 +93,10 @@ def make_folds(df: pd.DataFrame, y: np.ndarray, cfg: dict, task: str) -> np.ndar
             folds[chunk] = f
         return folds
     elif scheme == "holdout":
+        if group:  # whole groups go to one side
+            splitter = model_selection.GroupShuffleSplit(1, test_size=cv["holdout_size"], random_state=seed)
+            folds[next(splitter.split(idx, groups=df[group].to_numpy()))[1]] = 0
+            return folds
         stratify = y if task in {"binary", "multiclass", "ordinal"} else None
         _, valid = model_selection.train_test_split(
             idx, test_size=cv["holdout_size"], random_state=seed, stratify=stratify
@@ -113,6 +127,8 @@ def folds_path(cfg: dict, task: str) -> Path:
     stem = Path(cfg["data"]["train"]).stem
     parent = Path(cfg["data"]["train"]).parent.name
     scheme = default_scheme(cfg, task)
+    if scheme == "holdout" and cfg["cv"]["group_col"]:
+        scheme = "holdout_group"
     rows = f"_n{cfg['data']['nrows']}" if cfg["data"]["nrows"] else ""
     name = f"{parent}_{stem}_{scheme}_{cfg['cv']['n_splits']}_s{cfg['seed']}{rows}.csv"
     return Path(cfg["output_dir"]) / "folds" / name
@@ -123,7 +139,7 @@ def get_folds(df: pd.DataFrame, y: np.ndarray, cfg: dict, task: str, force: bool
     path = folds_path(cfg, task)
     ids = row_ids(cfg, df)
     if path.exists() and not force:
-        saved = pd.read_csv(path)
+        saved = read_table(path)
         if len(saved) != len(df) or not np.array_equal(saved.iloc[:, 0].astype(str), ids.astype(str)):
             raise ValueError(
                 f"{path} does not match the training rows. Delete it or run `mlt folds --force`."
@@ -134,6 +150,12 @@ def get_folds(df: pd.DataFrame, y: np.ndarray, cfg: dict, task: str, force: bool
         path.parent.mkdir(parents=True, exist_ok=True)
         pd.DataFrame({ids.name or "row": ids, "fold": folds}).to_csv(path, index=False)
         LOG.info("wrote folds to %s", path)
+    col = cfg["cv"]["group_col"] or cfg["data"]["id_col"]
+    if col in df.columns and default_scheme(cfg, task) != "time":
+        split = int((pd.Series(folds).groupby(df[col].to_numpy()).nunique() > 1).sum())
+        if split:
+            LOG.warning("%d values of '%s' are in several folds of %s, so the score may leak. Use cv.group_col: %s with "
+                        "cv.scheme: group (`mlt folds --force` rewrites an older file)", split, col, path, col)
     return folds, path, array_hash(folds)
 
 
