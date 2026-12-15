@@ -13,13 +13,16 @@ from pathlib import Path
 
 import yaml
 
+from .metrics import METRICS, is_custom, register_metric
+
 DEFAULTS: dict = {
     "name": None,  # defaults to the config file name
     "extends": None,
     "seed": 42,
-    "modality": "tabular",  # tabular | text | image | segmentation
-    "task": None,  # binary | multiclass | multilabel | regression | ordinal (inferred if empty)
-    "metric": None,  # see mlt.metrics.METRICS (a sensible default per task if empty)
+    "modality": "tabular",  # tabular | text | image | segmentation | custom (your own class)
+    "task": None,  # binary | multiclass | multilabel | regression | ordinal (inferred if empty) | custom
+    "metric": None,  # see mlt.metrics.METRICS (a sensible default per task if empty), or module:function
+    "metric_direction": None,  # maximize | minimize, required with a module:function metric
     "output_dir": "outputs",
     "target_transform": None,  # log1p: train on log1p(y), predict expm1 (RMSLE-style targets)
     "data": {
@@ -77,6 +80,7 @@ DEFAULTS: dict = {
     },
     "model": {
         "name": None,
+        "entry": None,  # modality custom: module:ClassName, see mlt.pipelines.base
         "backbone": None,  # transformers / timm / smp encoder name
         "params": {},
         "early_stopping_rounds": 100,
@@ -149,11 +153,11 @@ def _check_keys(user: dict, ref: dict, prefix: str = "") -> None:
 
 
 def merge_layer(base: dict, layer: dict) -> dict:
-    """Apply one config layer. Switching model.name drops the params of the previous model."""
-    new_name = (layer.get("model") or {}).get("name")
-    old_name = (base.get("model") or {}).get("name")
-    if new_name and old_name and new_name != old_name:
-        base = deep_merge(base, {"model": {"params": {}}})
+    """Apply one config layer. Switching model.name (or model.entry) drops the params of the previous model."""
+    for key in ("name", "entry"):
+        new, old = (layer.get("model") or {}).get(key), (base.get("model") or {}).get(key)
+        if new and old and new != old:
+            base = deep_merge(base, {"model": {"params": {}}})
     return deep_merge(base, layer)
 
 
@@ -204,8 +208,8 @@ def load_config(path: str | Path | None = None, overrides: list[str] | None = No
     return cfg
 
 
-MODALITIES = {"tabular", "text", "image", "segmentation"}
-TASKS = {"binary", "multiclass", "multilabel", "regression", "ordinal", "segmentation"}
+MODALITIES = {"tabular", "text", "image", "segmentation", "custom"}
+TASKS = {"binary", "multiclass", "multilabel", "regression", "ordinal", "segmentation", "custom"}
 
 
 def validate(cfg: dict) -> None:
@@ -227,6 +231,32 @@ def validate(cfg: dict) -> None:
             raise ConfigError("data.mask_col is required for segmentation")
     if cfg["target_transform"] not in (None, "log1p"):
         raise ConfigError("target_transform must be empty or log1p")
+    _validate_custom(cfg)
+
+
+def _validate_custom(cfg: dict) -> None:
+    metric, direction = cfg["metric"], cfg["metric_direction"]
+    if is_custom(metric):
+        if direction not in {"maximize", "minimize"}:
+            raise ConfigError(f"metric '{metric}' needs metric_direction: maximize or minimize")
+        if cfg["modality"] == "segmentation":
+            raise ConfigError("segmentation runs are scored with dice; use modality: custom for another metric")
+        register_metric(metric, direction)
+    elif direction not in {None, "maximize", "minimize"}:
+        raise ConfigError("metric_direction must be maximize or minimize")
+    elif direction and metric in METRICS and METRICS[metric].greater_is_better != (direction == "maximize"):
+        raise ConfigError(f"metric_direction: {direction} contradicts the built-in metric '{metric}'; remove it")
+    if cfg["model"]["entry"] and cfg["modality"] != "custom":
+        raise ConfigError("model.entry needs modality: custom")
+    if cfg["modality"] == "custom" and cfg["task"] is None and (metric is None or is_custom(metric)):
+        cfg["task"] = "custom"
+    if cfg["task"] == "custom":
+        if cfg["modality"] != "custom":
+            raise ConfigError("task: custom needs modality: custom (the built-in models predict numbers)")
+        if not is_custom(metric):
+            raise ConfigError("task: custom needs your own metric, for example metric: solution:metric")
+        if cfg["target_transform"]:
+            raise ConfigError("target_transform is for numeric targets, not for task: custom")
 
 
 def save_config(cfg: dict, path: str | Path) -> None:

@@ -1,0 +1,19 @@
+# mlt example shorthand  ->  mlt run configs/examples/custom_shorthand.yaml
+# Text in, text out: expand notes typed in shorthand ("fnd a bt" -> "found a boot"). No torch, a few seconds.
+# The model and the metric are the two names in custom_shorthand.py, next to this file.
+modality: custom
+task: custom
+metric: configs.examples.custom_shorthand:cer
+metric_direction: minimize
+data:
+  train: data/shorthand/train.csv
+  test: data/shorthand/test.csv
+  sample_submission: data/shorthand/sample_submission.csv
+  id_col: id
+  target: text
+cv:
+  group_col: writer          # the test writers are new, so a fold never splits a writer
+model:
+  entry: configs.examples.custom_shorthand:WordTable
+  params:
+    use_previous_word: true

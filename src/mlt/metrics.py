@@ -3,6 +3,9 @@
 Predictions are always 2-D arrays of shape (n, n_outputs): a probability for binary, one column
 per class for multiclass, one per label for multilabel, a value for regression and ordinal.
 Metrics that need hard labels threshold or argmax the probabilities themselves.
+
+`metric: "module:function"` with `metric_direction` plugs in your own function(y_true, y_pred).
+It receives one value per row (1-D arrays), or 2-D arrays when there are several columns.
 """
 
 from __future__ import annotations
@@ -14,6 +17,8 @@ import numpy as np
 from scipy import optimize
 from sklearn import metrics as skm
 
+from .utils import load_object
+
 EPS = 1e-15
 
 
@@ -22,7 +27,7 @@ class Metric:
     name: str
     fn: Callable
     greater_is_better: bool
-    kind: str  # proba | label | value | mask
+    kind: str  # proba | label | value | mask | custom
 
     def better(self, a: float, b: float) -> bool:
         return a > b if self.greater_is_better else a < b
@@ -190,7 +195,39 @@ METRICS: dict[str, Metric] = {
 LABEL_THRESHOLD_METRICS = {"accuracy", "balanced_accuracy", "f1", "precision", "recall", "mcc"}
 
 
+CUSTOM_METRICS: dict[str, Metric] = {}  # filled by load_config
+
+
+def is_custom(name: str | None) -> bool:
+    return bool(name) and ":" in name
+
+
+def register_metric(name: str, direction: str) -> None:
+    """Remember the direction of a `module:function` metric; the function is imported on first use."""
+    CUSTOM_METRICS[name] = Metric(name, lambda y, p: load_object(name, "metric")(y, p),
+                                  direction == "maximize", "custom")
+
+
+def custom_score(name: str, y, pred) -> float:
+    def flat(a):
+        a = np.asarray(a)
+        return a[:, 0] if a.ndim == 2 and a.shape[1] == 1 else a
+
+    value = load_object(name, "metric")(flat(y), flat(pred))
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"metric '{name}' must return one number, got {type(value).__name__}") from None
+    if np.isnan(value):
+        raise ValueError(f"metric '{name}' returned nan")
+    return value
+
+
 def get_metric(name: str) -> Metric:
+    if is_custom(name):
+        if name not in CUSTOM_METRICS:
+            raise ValueError(f"metric '{name}' needs metric_direction: maximize or minimize in the config")
+        return CUSTOM_METRICS[name]
     if name not in METRICS:
         raise KeyError(f"unknown metric '{name}'. Available: {', '.join(METRICS)}")
     return METRICS[name]
@@ -198,12 +235,16 @@ def get_metric(name: str) -> Metric:
 
 def score(name: str, y: np.ndarray, pred: np.ndarray, task: str, threshold: float = 0.5,
           cuts: list[float] | None = None, classes=None) -> float:
-    m = get_metric(name)
+    if task == "custom":
+        return custom_score(name, y, pred)
     pred = np.asarray(pred, dtype=float)
     if pred.ndim == 1:
         pred = pred[:, None]
     if cuts is not None and task == "ordinal":
         pred = cuts_to_labels(pred[:, 0], cuts, classes)[:, None].astype(float)
+    if is_custom(name):
+        return custom_score(name, y, pred)
+    m = get_metric(name)
     if m.name in LABEL_THRESHOLD_METRICS and task in {"binary", "multilabel"}:
         return float(m.fn(y, pred, task, threshold=threshold))
     return float(m.fn(y, pred, task))

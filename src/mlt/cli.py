@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import sys
+import traceback
+from pathlib import Path
 
 from .utils import LOG, setup_logging
 
@@ -18,7 +20,8 @@ def _cfg(args):
 def cmd_init(args):
     from .scaffold import scaffold
 
-    scaffold(args.train, args.test, args.sample, args.out, metric=args.metric, name=args.name)
+    scaffold(args.train, args.test, args.sample, args.out, metric=args.metric, name=args.name,
+             modality=args.modality)
 
 
 def cmd_example(args):
@@ -46,6 +49,14 @@ def cmd_run(args):
     print(f"\n{cfg['name']}: CV {res.score:.5f}  ->  {res.run_dir}")
 
 
+def cmd_import(args):
+    from .importer import import_run
+
+    cfg = _cfg(args)
+    res = import_run(cfg, args.oof, args.test_pred)
+    print(f"\n{cfg['name']}: CV {res.score:.5f}  ->  {res.run_dir}")
+
+
 def cmd_predict(args):
     from .predict import predict_file
 
@@ -56,8 +67,8 @@ def cmd_validate(args):
     from .data import read_table
     from .submission import validate_submission
 
-    sub = read_table(args.submission)
-    sample = read_table(args.sample) if args.sample else None
+    sub = read_table(args.submission, id_col=args.id_col)
+    sample = read_table(args.sample, id_col=args.id_col) if args.sample else None
     problems = validate_submission(sub, sample, args.id_col, allow_empty=args.allow_empty)
     if problems:
         for p in problems:
@@ -67,12 +78,18 @@ def cmd_validate(args):
 
 
 def cmd_score(args):
-    from .data import read_table
+    from .data import read_predictions, read_table
+    from .metrics import is_custom
     from .submission import score_submission
 
-    sub, sol = read_table(args.submission), read_table(args.solution)
-    id_col = args.id_col or sol.columns[0]
-    value = score_submission(sub, sol, args.metric, args.task, id_col)
+    task = args.task or ("custom" if is_custom(args.metric) else None)
+    if task is None or (task == "custom" and not is_custom(args.metric)):
+        raise ValueError("a built-in metric needs --task binary, multiclass, regression...; "
+                         "--task custom needs --metric module:function")
+    id_col = args.id_col or read_table(args.solution, nrows=1).columns[0]
+    sub, sol = (read_predictions(f, id_col) if task == "custom" else read_table(f, id_col=id_col)
+                for f in (args.submission, args.solution))
+    value = score_submission(sub, sol, args.metric, task, id_col)
     print(f"{args.metric}: {value:.5f}")
 
 
@@ -130,6 +147,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--test")
     sp.add_argument("--sample", help="sample_submission file")
     sp.add_argument("--metric")
+    sp.add_argument("--modality", choices=["custom"],
+                    help="custom: also write solution.py with a model class and a metric to fill "
+                         "(default: tabular, text or image, guessed from the files)")
     sp.add_argument("--name")
     sp.add_argument("--out", help="config path (default: configs/<name>.yaml)")
     sp.set_defaults(func=cmd_init)
@@ -145,6 +165,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = with_config(sub.add_parser("run", help="folds + train every fold + OOF + test predictions + submission"))
     sp.set_defaults(func=cmd_run)
+
+    sp = sub.add_parser("import", help="register predictions made by your own training code as a run")
+    sp.add_argument("config", help="experiment YAML with the data, cv and metric")
+    sp.add_argument("oof", help="csv with the id column and the out-of-fold predictions (column pred)")
+    sp.add_argument("test_pred", nargs="?", help="csv with the id column and the test predictions")
+    sp.add_argument("--name", required=True, help="run name")
+    sp.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="override a config value")
+    sp.set_defaults(func=cmd_import)
 
     sp = sub.add_parser("predict", help="predict a new file with a finished run")
     sp.add_argument("run", help="run folder, e.g. outputs/my_run")
@@ -163,8 +191,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("score", help="score a submission against a local solution file")
     sp.add_argument("submission")
     sp.add_argument("--solution", required=True)
-    sp.add_argument("--metric", required=True)
-    sp.add_argument("--task", required=True)
+    sp.add_argument("--metric", required=True, help="a metric name, or module:function")
+    sp.add_argument("--task", help="binary, multiclass, regression... (a module:function metric defaults to custom)")
     sp.add_argument("--id-col")
     sp.set_defaults(func=cmd_score)
 
@@ -204,6 +232,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None):
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")  # a Windows console cannot print every alphabet
     setup_logging()
     args = build_parser().parse_args(argv)
     try:
@@ -212,6 +242,8 @@ def main(argv=None):
         if args.debug:
             raise
         LOG.error("%s: %s", type(exc).__name__, exc)
+        if not Path(traceback.extract_tb(exc.__traceback__)[-1].filename).is_relative_to(Path(__file__).parent):
+            LOG.error("raised outside mlt, perhaps in your own code; `mlt --debug %s ...` shows where", args.command)
         sys.exit(1)
 
 

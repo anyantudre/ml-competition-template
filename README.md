@@ -14,11 +14,33 @@
 One experiment is one YAML file. `mlt run` builds the cross-validation folds (once, then reused),
 trains every fold, scores the out-of-fold (OOF) predictions with the competition metric, averages
 the fold models on the test set and writes a submission checked against `sample_submission.csv`.
-The same command covers tabular data, text, image classification and segmentation.
+The same command covers tabular data, text, image classification and segmentation. For anything else
+(speech, translation, detection, OCR...) plug in [your own model and metric](#anything-else-your-own-model-and-metric),
+or [train elsewhere](#trained-elsewhere) and keep only the folds, the scoring and the checks.
 
 The workflow and many techniques follow Abhishek Thakur's book
 [Approaching (Almost) Any Machine Learning Problem](https://github.com/abhishekkrthakur/approachingalmost).
 The [chapter map](#what-comes-from-the-book) shows where each chapter lives in the code.
+
+## Use it, change it, or skip it
+
+This is a common frame to start faster, not a rule. Decide on the first day, after reading the competition rules.
+
+**Use it as it is** when
+- the data is a train file and a test file, and the answer is a prediction file with one row per id;
+- the target is a class, a number, several labels, or a mask;
+- you want comparable runs: same folds, same metric, one line per run in `runs.csv`.
+
+**Change this first**
+- the folds (`cv`): split the way the hidden test was split (new speakers, new sites, later dates);
+- the metric: write the competition's own one if it is not in the list (`metric: "solution:metric"`);
+- the model: use `modality: custom`, or your own training code with `mlt import`. The default models are
+  starting points, some of them [dated](#what-is-dated-in-the-book).
+
+**Skip it** when
+- the answer is an agent or a game player: there is no train file and nothing to predict out of fold;
+- the organisers give a starter kit with its own training and evaluation code: start from theirs;
+- the submission is a notebook or a container: keep the folds and the scoring, but build and time the package yourself.
 
 ## Quickstart
 
@@ -43,8 +65,8 @@ mlt run configs/examples/adult.yaml    # folds + 5 fold models + OOF score + sub
 mlt score outputs/adult/submission.csv --solution data/adult/solution.csv --metric auc --task binary
 ```
 
-`mlt example list` shows the ten bundled datasets (binary, multiclass, regression, ordinal,
-multilabel, text, images, masks).
+`mlt example list` shows the eleven bundled datasets (binary, multiclass, regression, ordinal,
+multilabel, text, images, masks, text to text).
 
 ## A new competition
 
@@ -85,7 +107,7 @@ model:
 mlt run configs/comp.yaml --set model.name=catboost --name comp_cat
 ```
 
-Switching `model.name` (in a child config or with `--set`) drops the `model.params` written for
+Switching `model.name` or `model.entry` (in a child config or with `--set`) drops the `model.params` written for
 the previous model.
 
 ## What a run produces
@@ -98,7 +120,7 @@ outputs/
     config.yaml     the resolved config, every default filled in
     metrics.json    CV score, per-fold scores, duration, folds hash, git commit
     oof.csv         id, fold, target, out-of-fold predictions
-    test_pred.csv   test predictions averaged over the fold models
+    test_pred.csv   test predictions averaged over the fold models (custom task: see below)
     submission.csv  shaped like sample_submission and validated
     importance.csv  mean feature importance (tree and linear models)
     models/fold*/   fitted preprocessing and models, reloaded by predict and serve
@@ -113,22 +135,25 @@ back to a default without telling you.
 
 ```
 configs/
-  examples/          one config per bundled example (copy one to start)
+  examples/          one config per bundled example (copy one to start), and custom_shorthand.py,
+                     the model and metric of the custom example
   kaggle/            playground_s4e11.yaml, the competition this template grew out of
 notebooks/eda.ipynb  exploration driven by a config
 src/mlt/
-  cli.py             mlt init | example | check | folds | run | predict | validate | score
-                     | compare | ensemble | tune | select | serve
+  cli.py             mlt init | example | check | folds | run | import | predict | validate
+                     | score | compare | ensemble | tune | select | serve
   config.py          defaults, YAML loading, extends, --set overrides, key validation
   data.py            reading files, task inference, label encoding of the target
   folds.py           kfold, stratified, binned, group, stratified_group, time, holdout
   metrics.py         metrics with direction, MAP@k, QWK with tuned cuts, Dice/IoU
   train.py           the CV loop and the run folder
+  importer.py        register predictions made by your own training code as a run
   predict.py         reload a run and predict new rows
   submission.py      build, validate and locally score submissions
   features/          tabular preprocessing, feature selection, text helpers
   models/            model registry, entity embeddings, text, image and mask networks
-  pipelines/         one pipeline per modality (tabular, text, image, segmentation)
+  pipelines/         one pipeline per modality (tabular, text, image, segmentation);
+                     base.py is the class your own model extends
   engine.py          one PyTorch train/eval loop for every neural model
   ensemble.py        mean, rank, weighted and stacked blends of runs
   compare.py         paired bootstrap between two runs
@@ -227,9 +252,83 @@ mlt example digits_seg
 mlt run configs/examples/digits_seg.yaml
 ```
 
-Neural settings live under `train:` for every modality: `epochs`, `batch_size`, `lr`,
+Neural settings live under `train:` for every built-in neural model: `epochs`, `batch_size`, `lr`,
 `weight_decay`, `scheduler` (cosine, linear, constant), `warmup_ratio`, `patience`, `grad_accum`,
 `max_grad_norm`, `image_size`, `max_len`, `amp`, `device`.
+
+## Anything else: your own model and metric
+
+`modality: custom` runs a class of yours in the same loop. `mlt init` writes a config and a
+`solution.py` that already runs, with the class and the metric to replace:
+
+```bash
+mlt init --modality custom --train data/comp/train.csv --test data/comp/test.csv --sample data/comp/sample_submission.csv
+mlt run configs/comp.yaml
+```
+
+```yaml
+modality: custom
+task: custom                     # targets and predictions can be any text
+metric: solution:metric          # file.module:function(y_true, y_pred) -> float
+metric_direction: minimize       # or maximize
+model:
+  entry: solution:Model          # file.module:Class, extends mlt.pipelines.base.Pipeline
+  params: {}                     # yours, read with self.cfg["model"]["params"]
+```
+
+| in your class | what it does |
+|---|---|
+| `fit_fold(train, y_train, valid, y_valid, test, fold)` | trains one fold and returns anything `predict` needs |
+| `predict(artifact, df)` | one prediction per row of `df`, in the same order |
+| `combine(preds)`, optional | merges the list of fold predictions of the test set: vote, rescore, pick |
+| `save(artifact, folder)`, `load(folder)`, optional | replace joblib for models with their own format |
+
+Names are looked up from the folder you run `mlt` in (also the imports inside your files: `from src.asr.text import clean`).
+When your code fails, `mlt --debug run ...` shows where. A small text-to-text example runs offline, without torch:
+
+```bash
+mlt example shorthand                             # "fnd a bt" -> "found a boot", 30 writers
+mlt run configs/examples/custom_shorthand.yaml    # group folds, character error rate, vote between folds
+```
+
+What to know about `task: custom`:
+
+- Targets reach your code as strings, exactly as written in the csv: `007`, `NA` and an empty cell stay texts.
+  Return strings too (JSON for boxes or lists), because `oof.csv` and `test_pred.csv` store text.
+- Text has no average. Without `combine`, the test predictions come from the first trained fold. For a heavy model,
+  train once with `cv.scheme: holdout`, or `train.folds: [0]`.
+- One row per id. When an id has several rows (boxes, segments), first build a train file with one row per id and a
+  JSON list as target, the shape most submissions need.
+- `cv.scheme` is `kfold`, `group`, `time` or `holdout`. `mlt ensemble` refuses text, `mlt select` is for tabular data,
+  `mlt tune` needs a `tune.space`, and there is no `importance.csv` unless your class defines `importance`.
+- Commit `solution.py` before a run you may need to reproduce: `runs.csv` stores the Git commit, and a file Git does
+  not track yet does not mark it `-dirty`.
+
+Both plugs also work alone. Your class can serve a standard task (`task: binary`, `metric: auc`), and then returns
+numbers that are averaged and blended as usual. Your metric can score a built-in model: it receives what the model
+predicts (probabilities, with targets as class numbers from 0), and the submission holds the same probabilities unless you set
+`submission.pred_type: label`.
+
+### Trained elsewhere
+
+Hugging Face Trainer, NeMo, a Kaggle notebook: keep your script and use only the folds, the score and the checks.
+
+```bash
+mlt folds configs/comp.yaml                                  # 1. writes outputs/folds/<...>.csv: id, fold
+# 2. train with that file, save oof.csv (id, fold, pred) and test_pred.csv (id, pred)
+mlt import configs/comp.yaml oof.csv test_pred.csv --name whisper_v1
+```
+
+The import gives a run like any other: CV score, `runs.csv`, a checked submission, `mlt compare`, and `mlt ensemble`
+for numeric tasks. The config only needs `data`, `cv`, `task` and `metric`, no model; text also needs `modality: custom`, as
+`mlt init --modality custom` writes it. `oof.csv` may cover a single fold, but a covered fold must be complete, and its fold numbers must match the folds file. Binary needs one `pred` column, the
+probability of the second class in sorted order; multiclass needs one `pred_<class>` column per class. `test_pred.csv`
+is optional. With no config at all, two commands still work:
+
+```bash
+mlt validate my_submission.csv --sample data/comp/sample_submission.csv
+mlt score my_submission.csv --solution my_holdout.csv --metric solution:metric
+```
 
 ## Validation that tracks the leaderboard
 
@@ -243,7 +342,7 @@ plain k-fold, a `group_col` switches to group folds and a `time_col` to time fol
 | `binned` | regression with a skewed target: stratified on target bins (Sturges' rule) |
 | `group`, `stratified_group` | several rows per patient, user, document or site (`cv.group_col`) |
 | `time` | forecasting: each fold trains only on earlier rows (`cv.time_col`) |
-| `holdout` | very large data: one stratified split |
+| `holdout` | very large data or a heavy model: one stratified split, or whole groups with `cv.group_col` |
 
 `mlt check` runs before modelling and reports duplicated or shared ids, test rows copied from train,
 constant and mostly-missing columns, unseen test categories, single features that predict the target
@@ -262,6 +361,8 @@ mlt ensemble outputs/comp outputs/comp_xgb outputs/comp_cat --method weighted --
 
 `compare` scores both runs on the same resampled rows. It prints the gain, its standard error and a
 verdict: under one standard error the runs are tied, so do not spend a submission on the difference.
+Rows are resampled one by one, so with few large groups (speakers, patients) the real uncertainty is wider.
+With a slow metric of your own, lower `--n-boot` or cache its per-row part, as `custom_shorthand.py` does.
 
 `tune` searches `tune.space` (any config key, with `float`, `int` or `categorical` ranges) or a
 default space for the model. Trials stop early after a few weak folds (median pruning).
@@ -321,6 +422,7 @@ submission against the labels kept in `solution.csv`, the way a private leaderbo
 | newsgroups | | BiLSTM, no pretrained vectors | log loss, accuracy | 1.000 | 0.665 accuracy |
 | digits | image, 10 classes | MobileNetV3-small, 64 px, 3 epochs | accuracy | 0.929 | 0.975 |
 | digits_seg | segmentation | U-Net, resnet18 encoder, 3 epochs | Dice | 0.985 | 0.993 |
+| shorthand | custom, text to text | word table, vote of 5 folds | character error rate | 0.025 | 0.025 |
 | Kaggle S4E11 | binary, 140k rows | LightGBM | accuracy | 0.939 | on Kaggle |
 
 The demo settings are small on purpose (few epochs, small images) so everything runs on a CPU.
@@ -344,6 +446,35 @@ replaced reported 0.912 CV accuracy.
 | Text classification/regression | TF-IDF, Naive Bayes, BiLSTM with pretrained vectors, transformers |
 | Ensembling and stacking | mean, rank, optimised weights, stacking on OOF predictions with shared folds |
 | Reproducible code & model serving | saved configs, seeds, folds hash, FastAPI service, Dockerfile |
+
+## Notes that stay short (optional)
+
+`python scripts/docs_tool.py init` creates four notes files (in French) and two empty logs in `docs/`: rules, method, journal, research, `scores.csv`, `runs.csv`. `python scripts/docs_tool.py check` warns about files that are too long, broken links and placeholders left. It never blocks, and the limit is the number in the first line of each file: change it when the competition needs more. `scripts/score_journal.py` compares local, public and private scores. Delete `scripts/` and `templates/` if you do not want them.
+
+## What is dated in the book
+
+The book is from 2020. Its method still holds: choose the validation first, keep out-of-fold predictions, start from
+simple baselines, blend different models. Gradient boosting holds too: among the 2025 winning solutions counted by
+[ML Contests][mlc], 14 used XGBoost, 14 LightGBM and 8 CatBoost. What has aged is mostly the choice of neural models,
+so read the built-in ones as baselines.
+
+| In the book, and here | Today | Source |
+|---|---|---|
+| Text: BiLSTM on fastText vectors, BERT-size encoders | open LLMs, mostly Qwen, often with LoRA and quantised weights; one 2025 winning team used BERT-style encoders | [ML Contests][mlc] |
+| Images: ResNet-type CNNs | transformers (DINOv2, Swin) outnumbered CNNs among 2025 winners for the first time; ResNet and EfficientNet still appear, YOLO for detection | [ML Contests][mlc] |
+| Tables: entity embeddings as the neural model | TabM and RealMLP on par with boosted trees once ensembled, TabPFN on small data (up to 10,000 rows) | [TabArena][tabarena] |
+| Blending: averages, fitted weights, stacking | all still used; add hill climbing over many runs, several seeds per model, and a last fit on all the data | [NVIDIA][nvidia] |
+| The deliverable is a file of predictions | code competitions, where your code predicts a private test set, are now more common | [ML Contests][mlc] |
+| Not covered: speech | 4 of the 5 speech competitions of 2025 were won with a fine-tuned Whisper | [ML Contests][mlc] |
+
+The template does not include these newer models: plug them in with `modality: custom` or `mlt import`. Winner counts
+say what won, not what is useless, and one year is a small sample. Read the rules before choosing a tool:
+[Zindi](https://zindi.world/rules), for example, does not allow AutoML tools (rule 3.4) and may change your rank if your
+code does not reproduce your score (rule 5.1).
+
+[mlc]: https://mlcontests.com/state-of-machine-learning-competitions-2025
+[tabarena]: https://arxiv.org/abs/2506.16791
+[nvidia]: https://developer.nvidia.com/blog/the-kaggle-grandmasters-playbook-7-battle-tested-modeling-techniques-for-tabular-data/
 
 ## Development
 

@@ -44,6 +44,8 @@ jobs:
           mlt run configs/examples/breast_cancer.yaml
           mlt validate outputs/breast_cancer/submission.csv --sample data/breast_cancer/sample_submission.csv
           mlt score outputs/breast_cancer/submission.csv --solution data/breast_cancer/solution.csv --metric auc --task binary
+          mlt example shorthand
+          mlt run configs/examples/custom_shorthand.yaml
 
   deep:
     name: neural pipelines (CPU)

@@ -47,6 +47,11 @@ def run_checks(cfg: dict) -> dict:
                 print("note: skewed classes, prefer auc / logloss / f1 over accuracy")
         elif task == "multilabel":
             print(y.mean().round(4).to_string())
+        elif task == "custom":
+            for c in names:
+                n = y[c].astype(str).str.len()
+                print(f"{c}: {y[c].astype(str).nunique()} different values, {int((n == 0).sum())} empty, "
+                      f"length median {n.median():.0f}, p95 {n.quantile(0.95):.0f}, max {n.max()}")
         else:
             print(y.iloc[:, 0].describe().to_string())
             if (y.iloc[:, 0] > 0).all() and y.iloc[:, 0].skew() > 1:
