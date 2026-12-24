@@ -41,6 +41,16 @@ This is a common frame to start faster, not a rule. Decide on the first day, aft
 - the answer is an agent or a game player: there is no train file and nothing to predict out of fold;
 - the organisers give a starter kit with its own training and evaluation code: start from theirs;
 - the submission is a notebook or a container: keep the folds and the scoring, but build and time the package yourself.
+- nothing is trained on rows: the solution is a zero-shot model, signal processing, or a file-to-file
+  transformation (audio to audio, image to image). There is no fold loop to reuse.
+
+Skipping the code does not mean skipping the habits. A project that writes its own pipeline keeps the same
+shape, so that every competition folder reads the same way:
+- `docs/` for the rules, the journal, the research notes and the method, with `scores.csv` and `runs.csv`
+  (see [Notes that stay short](#notes-that-stay-short-optional); the script works without `mlt`);
+- `scripts/` for entry points, then `src/<package>/`, `configs/` and `tests/` once code is reused;
+- data, weights and outputs out of git, one row per run, the official metric run locally, and a check of
+  the file before every upload.
 
 ## Quickstart
 
