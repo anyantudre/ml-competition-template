@@ -65,6 +65,9 @@ Adapted from the principles of [andrej-karpathy-skills](https://github.com/multi
    - your own training script (HF Trainer, NeMo, a notebook): `mlt folds configs/<c>.yaml`, train on that
      folds file, then `mlt import configs/<c>.yaml oof.csv test_pred.csv --name <run>` (README "Trained
      elsewhere").
+   - nothing to predict out of fold (zero-shot generation, signal processing, audio to audio, an agent):
+     skip `mlt` and write your own pipeline. Keep the layout and the habits listed in the README under
+     "Use it, change it, or skip it", and stop at this step: steps 3 and 4 do not apply.
 3. `mlt check configs/<c>.yaml`, then `mlt run configs/<c>.yaml`. With `task: custom`, write `combine()` or
    the test predictions come from the first trained fold only.
 4. `mlt validate outputs/<run>/submission.csv --sample data/<c>/sample_submission.csv` on every file before
@@ -88,7 +91,8 @@ Do not force a task into a built-in modality.
 
 Keep one file, `TEMPLATE_FEEDBACK.md` at the project root, in English. One line per point:
 `- <date> | <task type> | worked / slowed / blocked | what happened, file:line | proposed change`
-An edit you made to `src/mlt/` is a point too. At the end of the competition, add one line:
+An edit you made to `src/mlt/` is a point too. A project that skipped `mlt` still writes this file: the
+reason in a few lines, and what would have made the template usable. At the end of the competition, add one line:
 `verdict: flexible enough for <task type>: yes / no, because ...`. A fix useful beyond this competition
 may go to the template as a pull request against `flexible-core` (part B), only once the maintainer agrees;
 otherwise the feedback file is enough.
